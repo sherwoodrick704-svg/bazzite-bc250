@@ -1,0 +1,10 @@
+[Unit]
+Description=Seed BC250 user config into bazzite home
+After=systemd-user-sessions.service
+ConditionPathExists=/usr/share/bc250/skel
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/bc250/user-seed.sh
+RemainAfterExit=yes
+[Install]
+WantedBy=multi-user.target

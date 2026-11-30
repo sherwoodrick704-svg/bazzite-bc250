@@ -1,0 +1,9 @@
+#!/usr/bin/bash
+IFACE="$1"; ACTION="$2"
+case "$ACTION" in up|dhcp4-change|dhcp6-change) ;; *) exit 0 ;; esac
+[ -d "/sys/class/net/$IFACE/device" ] || exit 0
+if ethtool "$IFACE" 2>/dev/null | grep -q 'Supports Wake-on:.*g'; then
+  ethtool -s "$IFACE" wol g 2>/dev/null || true
+  echo enabled > "/sys/class/net/$IFACE/device/power/wakeup" 2>/dev/null || true
+fi
+exit 0

@@ -1,0 +1,10 @@
+[Unit]
+Description=BC250 Aggressive Fan Curve
+After=multi-user.target
+[Service]
+Type=simple
+ExecStart=/usr/libexec/bc250/bc250-fan.sh
+Restart=always
+RestartSec=3
+[Install]
+WantedBy=multi-user.target

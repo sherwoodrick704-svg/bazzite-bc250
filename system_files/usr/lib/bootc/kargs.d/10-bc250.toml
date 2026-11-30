@@ -1,0 +1,2 @@
+# BC250 GPU memory (TTM) tuning
+kargs = ["ttm.pages_limit=3959290", "ttm.page_pool_size=3959290"]

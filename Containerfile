@@ -3,6 +3,7 @@
 FROM ghcr.io/ublue-os/bazzite-deck-gnome:stable-44.20260908
 
 # Copy build script and run it, then finalize the ostree container.
+COPY system_files /
 COPY build_files /tmp/build_files
 RUN chmod +x /tmp/build_files/build.sh \
  && /tmp/build_files/build.sh \

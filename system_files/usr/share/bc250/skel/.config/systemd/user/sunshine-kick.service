@@ -1,0 +1,8 @@
+[Unit]
+Description=Refresh Sunshine KMS capture after display settles
+After=graphical-session.target
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/bc250/sunshine-kick.sh
+[Install]
+WantedBy=graphical-session.target

@@ -1,0 +1,10 @@
+[Unit]
+Description=BC250 auto-sleep when idle
+After=multi-user.target
+[Service]
+Type=simple
+ExecStart=/usr/libexec/bc250/bc250-autosleep.sh
+Restart=always
+RestartSec=10
+[Install]
+WantedBy=multi-user.target
