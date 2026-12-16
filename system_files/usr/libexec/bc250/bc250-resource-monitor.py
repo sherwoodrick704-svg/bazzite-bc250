@@ -8,11 +8,15 @@ RETENTION_S = int(os.environ.get("RETENTION_H", "12")) * 3600
 MAX_VIEW_S  = int(os.environ.get("MAX_VIEW_MIN", "180")) * 60
 SNAPSHOT    = os.environ.get("SNAPSHOT", "/var/home/bazzite/bc250-resmon.json")
 SCLK_MAX    = int(os.environ.get("SCLK_MAX", "2150"))
+STAY_AWAKE  = "/var/home/bazzite/stay-awake"
+SKIP_IF     = ("lo","veth","docker","virbr","br-","tailscale","wg","cni","flannel","tun","tap")
 
 _lock = threading.Lock()
 samples = deque()
 markers = deque()
 _prev_cpu = {}
+_prev_net = None
+_upd = {"state": "idle", "log": ""}
 
 def cpu_pcts():
     global _prev_cpu
@@ -100,6 +104,48 @@ def read_pm_info():
         return d
     return {}
 
+def _nics():
+    out = []
+    for d in glob.glob("/sys/class/net/*"):
+        n = os.path.basename(d)
+        if n.startswith(SKIP_IF) or not os.path.exists(d + "/statistics/rx_bytes"):
+            continue
+        out.append(n)
+    return out
+
+def net_rates():
+    """Download/upload in Mbit/s summed across real NICs, since the previous sample."""
+    global _prev_net
+    rx = tx = 0
+    for n in _nics():
+        try:
+            rx += int(open("/sys/class/net/%s/statistics/rx_bytes" % n).read())
+            tx += int(open("/sys/class/net/%s/statistics/tx_bytes" % n).read())
+        except Exception:
+            pass
+    now = time.time(); prev = _prev_net; _prev_net = (now, rx, tx)
+    if not prev or now <= prev[0]:
+        return None, None
+    dt = now - prev[0]
+    return (round(max(0, rx - prev[1]) * 8 / dt / 1e6, 1),
+            round(max(0, tx - prev[2]) * 8 / dt / 1e6, 1))
+
+def link_info():
+    """e.g. 'enp4s0 1 Gb/s' for each NIC that is up."""
+    parts = []
+    for n in _nics():
+        try:
+            if open("/sys/class/net/%s/operstate" % n).read().strip() != "up":
+                continue
+            sp = int(open("/sys/class/net/%s/speed" % n).read().strip())
+            if sp <= 0:
+                parts.append(n)
+            else:
+                parts.append("%s %s" % (n, ("%g Gb/s" % (sp / 1000)) if sp >= 1000 else ("%d Mb/s" % sp)))
+        except Exception:
+            parts.append(n)
+    return ", ".join(parts) or None
+
 def load_avg():
     try: return float(open("/proc/loadavg").read().split()[0])
     except Exception: return None
@@ -112,7 +158,8 @@ def sample_now():
         sclk = gpu_freq_fallback()
     gload = round(min(100.0, 100.0 * sclk / SCLK_MAX), 1) if sclk is not None else None
     gt = hwmon_temp("amdgpu")
-    return {"ts": time.time(), "cpu": tot, "coremax": cmax, "sclk": sclk, "gload": gload,
+    rx, tx = net_rates()
+    return {"rx": rx, "tx": tx, "ts": time.time(), "cpu": tot, "coremax": cmax, "sclk": sclk, "gload": gload,
             "ctemp": hwmon_temp("k10temp"), "gtemp": gt if gt is not None else pm.get("gtemp"),
             "power": pm.get("power"), "fan": fan_rpm(), "fanpct": fan_pct(), "load": load_avg()}
 
@@ -145,7 +192,7 @@ def snap_load():
         pass
 
 def sampler():
-    cpu_pcts()
+    cpu_pcts(); net_rates()
     snap_load()
     time.sleep(1)
     last_save = 0.0
@@ -179,9 +226,11 @@ def build_data():
     labels = [int(s["ts"] * 1000) for s in snap]
     def ser(key): return [s.get(key) for s in snap]
     mk_sorted = sorted(mk, key=lambda m: m["ts"], reverse=True)
-    return {"cur": cur, "count": len(snap),
+    return {"cur": cur, "count": len(snap), "link": link_info(),
+            "stayawake": os.path.exists(STAY_AWAKE), "update": dict(_upd),
             "chart": {"labels": labels, "cpu": ser("cpu"), "coremax": ser("coremax"),
-                      "gload": ser("gload"), "ctemp": ser("ctemp"), "gtemp": ser("gtemp"), "fanpct": ser("fanpct")},
+                      "gload": ser("gload"), "ctemp": ser("ctemp"), "gtemp": ser("gtemp"), "fanpct": ser("fanpct"),
+                      "rx": ser("rx"), "tx": ser("tx")},
             "markers": [{"ts": int(m["ts"]*1000), "cpu": m.get("cpu"), "coremax": m.get("coremax"),
                          "sclk": m.get("sclk"), "gtemp": m.get("gtemp"), "ctemp": m.get("ctemp"),
                          "power": m.get("power"), "fan": m.get("fan")} for m in mk_sorted],
@@ -215,12 +264,17 @@ th{color:var(--muted);font-weight:500;font-size:11px;text-transform:uppercase}
 .hot{color:var(--red);font-weight:600}.note{color:var(--muted);font-size:12px}
 </style></head><body>
 <h1>BC250 Resource Monitor</h1>
-<div class=sub>Real sensors: CPU load, GPU clock, temps, SoC power, and fan speed.</div>
+<div class=sub>Real sensors: CPU load, GPU clock, temps, SoC power, fan speed, and network traffic.</div>
 <button id=mark onclick="mark()">MARK A HITCH (tap now)</button>
 <div style="display:flex;gap:12px;margin-bottom:16px">
  <button id=killrd onclick="killRD()" style="flex:1;padding:14px;font-size:15px;font-weight:700;color:#fff;background:#7c3aed;border:none;border-radius:12px;cursor:pointer">Kill RetroDECK</button>
  <button id=rebootb onclick="rebootBtn()" style="flex:1;padding:14px;font-size:15px;font-weight:700;color:#fff;background:#b45309;border:none;border-radius:12px;cursor:pointer">Reboot</button>
 </div>
+<div style="display:flex;gap:12px;margin-bottom:16px">
+ <button id=stayb onclick="stayBtn()" style="flex:1;padding:14px;font-size:15px;font-weight:700;color:#fff;background:#334155;border:none;border-radius:12px;cursor:pointer">Stay Awake: off</button>
+ <button id=updb onclick="updBtn()" style="flex:1;padding:14px;font-size:15px;font-weight:700;color:#fff;background:#0f766e;border:none;border-radius:12px;cursor:pointer">Update</button>
+</div>
+<div id=updlog class=wrap style="display:none;white-space:pre-wrap;font:12px/1.4 ui-monospace,monospace;color:var(--muted)"></div>
 <div class=row>
  <div class=card><div class=k>CPU total</div><div class="v blue" id=cpu>-</div></div>
  <div class=card><div class=k>Hottest core</div><div class="v amber" id=coremax>-</div></div>
@@ -230,7 +284,10 @@ th{color:var(--muted);font-weight:500;font-size:11px;text-transform:uppercase}
  <div class=card><div class=k>GPU temp</div><div class="v red" id=gtemp>-</div></div>
  <div class=card><div class=k>Fan</div><div class="v green" id=fan>-</div></div>
  <div class=card><div class=k>Load</div><div class=v id=load>-</div></div>
+ <div class=card><div class=k>Download</div><div class="v blue" id=rx>-</div></div>
+ <div class=card><div class=k>Upload</div><div class="v green" id=tx>-</div></div>
 </div>
+<div class=sub id=link style="margin-top:-8px">Link: -</div>
 <div class=ranges>
  <button class=rng data-s=600 onclick="setRange(600)">10 min</button>
  <button class="rng on" data-s=1800 onclick="setRange(1800)">30 min</button>
@@ -238,6 +295,7 @@ th{color:var(--muted);font-weight:500;font-size:11px;text-transform:uppercase}
  <button class=rng data-s=10800 onclick="setRange(10800)">3 hours</button>
 </div>
 <div class=wrap><canvas id=chart></canvas></div>
+<div class=wrap><canvas id=netchart style="height:200px!important"></canvas></div>
 <div class=wrap>
  <div style="margin-bottom:8px"><b>Hitch markers</b> <span class=note>-- what the box was doing each time you tapped.</span></div>
  <table><thead><tr><th>Time</th><th>CPU %</th><th>Core %</th><th>GPU MHz</th><th>GPU C</th><th>CPU C</th><th>Watts</th><th>Fan RPM</th></tr></thead>
@@ -256,8 +314,15 @@ function rebootBtn(){var b=document.getElementById('rebootb');
  if(!_rb){_rb=true;b.textContent='Tap again to REBOOT';b.style.background='#dc2626';
   _rbt=setTimeout(function(){_rb=false;b.textContent='Reboot';b.style.background='#b45309';},3000);return;}
  clearTimeout(_rbt);_rb=false;b.textContent='Rebooting...';fetch('/reboot',{method:'POST'});}
+async function stayBtn(){try{await fetch('/stay-awake',{method:'POST'});}catch(e){}tick();}
+var _ud=false,_udt;
+function updBtn(){var b=document.getElementById('updb');
+ if(!_ud){_ud=true;b.textContent='Tap again: update + reboot';b.style.background='#dc2626';
+  _udt=setTimeout(function(){_ud=false;b.textContent='Update';b.style.background='#0f766e';},3000);return;}
+ clearTimeout(_udt);_ud=false;b.style.background='#0f766e';fetch('/update',{method:'POST'}).then(function(){tick()});}
+function rate(v){return v==null?'-':(v>=1000?(v/1000).toFixed(2)+' Gb/s':v+' Mb/s')}
 function setRange(s){RANGE=s;document.querySelectorAll('.rng').forEach(function(b){b.classList.toggle('on',(+b.dataset.s)===s)});tick();}
-var chart;
+var chart,netchart;
 async function tick(){
  var d=await (await fetch('/data')).json();var c=d.cur||{};
  document.getElementById('cpu').textContent=pv(c.cpu,'%');
@@ -268,6 +333,13 @@ async function tick(){
  document.getElementById('gtemp').textContent=pv(c.gtemp,' C');
  document.getElementById('fan').textContent=pv(c.fan,' RPM');
  document.getElementById('load').textContent=pv(c.load,'');
+ document.getElementById('rx').textContent=rate(c.rx);
+ document.getElementById('tx').textContent=rate(c.tx);
+ document.getElementById('link').textContent='Link: '+(d.link||'-');
+ var sb=document.getElementById('stayb');sb.textContent='Stay Awake: '+(d.stayawake?'ON':'off');sb.style.background=d.stayawake?'#16a34a':'#334155';
+ var u=d.update||{},ul=document.getElementById('updlog'),ub=document.getElementById('updb');
+ if(u.state&&u.state!=='idle'){ul.style.display='block';ul.textContent=u.log||'';}
+ if(!_ud){ub.textContent=u.state==='running'?'Updating...':u.state==='rebooting'?'Rebooting...':'Update';}
  var tb=document.getElementById('tb');tb.innerHTML='';
  d.markers.forEach(function(m){var tr=document.createElement('tr');
   tr.innerHTML='<td>'+ft(m.ts)+'</td><td'+(m.cpu>=90?" class=hot":"")+'>'+pv(m.cpu,'%')+'</td>'+
@@ -300,6 +372,18 @@ async function tick(){
   chart.data.datasets[4].data=pts(d.chart.ctemp);chart.data.datasets[5].data=pts(d.chart.gtemp);
   chart.data.datasets[6].data=mset;
  }
+ var nd=[pts(d.chart.rx),pts(d.chart.tx)];
+ if(!netchart){
+  netchart=new Chart(document.getElementById('netchart'),{type:'line',
+   data:{datasets:[
+     {label:'Download Mb/s',data:nd[0],borderColor:'#60a5fa',backgroundColor:'rgba(96,165,250,.15)',fill:true,borderWidth:1,pointRadius:0,tension:.2,spanGaps:true},
+     {label:'Upload Mb/s',data:nd[1],borderColor:'#34d399',borderWidth:1,pointRadius:0,tension:.2,spanGaps:true}]},
+   options:{animation:false,responsive:true,maintainAspectRatio:false,
+    scales:{x:{type:'linear',min:cutoff,max:nowms,ticks:{callback:ft,maxTicksLimit:8,color:'#8b97a7'},grid:{color:'#1f2937'}},
+      y:{min:0,title:{display:true,text:'network Mb/s',color:'#8b97a7'},ticks:{color:'#8b97a7'},grid:{color:'#1f2937'}}},
+    plugins:{legend:{labels:{color:'#8b97a7',boxWidth:12}}}}});
+ }else{netchart.data.datasets[0].data=nd[0];netchart.data.datasets[1].data=nd[1];}
+ netchart.options.scales.x.min=cutoff;netchart.options.scales.x.max=nowms;netchart.update('none');
  chart.options.scales.x.min=cutoff;chart.options.scales.x.max=nowms;chart.update('none');
 }
 tick();setInterval(tick,2000);
@@ -328,6 +412,48 @@ def do_reboot():
     except Exception as e:
         return {"ok": False, "out": str(e)[:200]}
 
+def toggle_stay_awake():
+    try:
+        if os.path.exists(STAY_AWAKE):
+            os.remove(STAY_AWAKE)
+        else:
+            open(STAY_AWAKE, "w").close()
+            try:
+                pw = pwd.getpwnam("bazzite"); os.chown(STAY_AWAKE, pw.pw_uid, pw.pw_gid)
+            except Exception:
+                pass
+        return {"ok": True, "on": os.path.exists(STAY_AWAKE)}
+    except Exception as e:
+        return {"ok": False, "out": str(e)[:200]}
+
+def _run_update():
+    """Pull the newest image; reboot into it only if one was actually staged."""
+    _upd.update(state="running", log="Checking for a new image...")
+    try:
+        p = subprocess.Popen(["rpm-ostree", "upgrade", "--unchanged-exit-77"],
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        tail = []
+        for line in p.stdout:
+            line = line.strip()
+            if line:
+                tail = (tail + [line])[-6:]; _upd["log"] = "\n".join(tail)
+        rc = p.wait()
+        if rc == 77:
+            _upd.update(state="current", log="Already on the newest image. Nothing to do.")
+        elif rc == 0:
+            _upd.update(state="rebooting", log="New image staged. Rebooting into it now...")
+            time.sleep(3); subprocess.Popen(["systemctl", "reboot"])
+        else:
+            _upd.update(state="error", log=("Update failed (exit %d)\n" % rc) + _upd["log"])
+    except Exception as e:
+        _upd.update(state="error", log=str(e)[:300])
+
+def start_update():
+    if _upd["state"] in ("running", "rebooting"):
+        return {"ok": False, "out": "already running"}
+    threading.Thread(target=_run_update, daemon=True).start()
+    return {"ok": True}
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
@@ -347,13 +473,17 @@ class Handler(BaseHTTPRequestHandler):
             self._send(json.dumps(kill_retrodeck()).encode(), "application/json")
         elif self.path.startswith("/reboot"):
             self._send(json.dumps(do_reboot()).encode(), "application/json")
+        elif self.path.startswith("/stay-awake"):
+            self._send(json.dumps(toggle_stay_awake()).encode(), "application/json")
+        elif self.path.startswith("/update"):
+            self._send(json.dumps(start_update()).encode(), "application/json")
         else:
             self.send_response(404); self.end_headers()
 
 def main():
     threading.Thread(target=sampler, daemon=True).start()
     srv = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
-    print("BC250 resource monitor v4 on :%d" % PORT, flush=True)
+    print("BC250 resource monitor v5 on :%d" % PORT, flush=True)
     srv.serve_forever()
 
 if __name__ == "__main__":
