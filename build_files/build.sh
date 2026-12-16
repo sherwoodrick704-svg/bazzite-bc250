@@ -33,7 +33,8 @@ printf 'blacklist nct6683\noptions nct6687 force=true\n' > /usr/lib/modprobe.d/n
 
 ### 4. BC250 host customizations (fan, auto-sleep, resource monitor, Sunshine capture, WoL)
 chmod 0755 /usr/libexec/bc250/*.sh /usr/lib/systemd/system-sleep/bc250-resume.sh /usr/lib/NetworkManager/dispatcher.d/99-bc250-wol 2>/dev/null || true
-systemctl enable bc250-fan.service bc250-autosleep.service bc250-resmon.service bc250-user-seed.service || true
+chmod 0755 /usr/libexec/bc250/bc250-8core-unlock
+systemctl enable bc250-fan.service bc250-autosleep.service bc250-resmon.service bc250-user-seed.service bc250-8core-unlock.service || true
 
 ### cleanup
 dnf5 -y remove gcc make git 'kernel-devel*' || true
