@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import os, time, json, glob, threading, subprocess, pwd
+import os, re, time, json, glob, threading, subprocess, pwd
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -17,6 +17,8 @@ markers = deque()
 _prev_cpu = {}
 _prev_net = None
 _upd = {"state": "idle", "log": ""}
+HEALTH = {"ts": 0, "items": [], "image": "?", "version": "?"}
+_hlock = threading.Lock()
 
 def cpu_pcts():
     global _prev_cpu
@@ -274,6 +276,13 @@ th{color:var(--muted);font-weight:500;font-size:11px;text-transform:uppercase}
  <button id=stayb onclick="stayBtn()" style="flex:1;padding:14px;font-size:15px;font-weight:700;color:#fff;background:#334155;border:none;border-radius:12px;cursor:pointer">Stay Awake: off</button>
  <button id=updb onclick="updBtn()" style="flex:1;padding:14px;font-size:15px;font-weight:700;color:#fff;background:#0f766e;border:none;border-radius:12px;cursor:pointer">Update</button>
 </div>
+<div class=wrap id=health>
+ <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+  <b id=hsum>System health: checking...</b>
+  <button class=rng onclick="loadHealth(1)">Re-check</button>
+ </div>
+ <details id=hdet style="margin-top:6px"><summary class=note style="cursor:pointer">Show all checks</summary><div id=hlist style="margin-top:6px;font-size:13px;line-height:1.6"></div></details>
+</div>
 <div id=updlog class=wrap style="display:none;white-space:pre-wrap;font:12px/1.4 ui-monospace,monospace;color:var(--muted)"></div>
 <div class=row>
  <div class=card><div class=k>CPU total</div><div class="v blue" id=cpu>-</div></div>
@@ -320,6 +329,16 @@ function updBtn(){var b=document.getElementById('updb');
  if(!_ud){_ud=true;b.textContent='Tap again: update + reboot';b.style.background='#dc2626';
   _udt=setTimeout(function(){_ud=false;b.textContent='Update';b.style.background='#0f766e';},3000);return;}
  clearTimeout(_udt);_ud=false;b.style.background='#0f766e';fetch('/update',{method:'POST'}).then(function(){tick()});}
+function esc(t){return String(t).replace(/[&<>"]/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]})}
+async function loadHealth(f){var s=document.getElementById('hsum');s.textContent='System health: checking...';s.style.color='';
+ try{var h=await (await fetch('/health'+(f?'?fresh=1':''))).json();var it=h.items||[],bad=it.filter(function(x){return !x.ok});
+  s.textContent=bad.length?('System health: '+bad.length+' issue'+(bad.length>1?'s':'')+' ('+(it.length-bad.length)+'/'+it.length+' OK)'):('System health: all good ('+it.length+'/'+it.length+')');
+  s.style.color=bad.length?'var(--red)':'var(--green)';
+  var g='',html='<div class=note>Image version '+esc(h.version)+'</div>';
+  it.forEach(function(x){if(x.group!==g){g=x.group;html+='<div style="margin-top:6px"><b>'+esc(g)+'</b></div>'}
+   html+='<div>'+(x.ok?'&#9989;':'&#10060;')+' '+esc(x.name)+(x.detail?' <span class=note>- '+esc(x.detail)+'</span>':'')+'</div>'});
+  document.getElementById('hlist').innerHTML=html;if(bad.length)document.getElementById('hdet').open=true;
+ }catch(e){s.textContent='System health: check failed';s.style.color='var(--red)'}}
 function rate(v){return v==null?'-':(v>=1000?(v/1000).toFixed(2)+' Gb/s':v+' Mb/s')}
 function setRange(s){RANGE=s;document.querySelectorAll('.rng').forEach(function(b){b.classList.toggle('on',(+b.dataset.s)===s)});tick();}
 var chart,netchart;
@@ -387,6 +406,7 @@ async function tick(){
  chart.options.scales.x.min=cutoff;chart.options.scales.x.max=nowms;chart.update('none');
 }
 tick();setInterval(tick,2000);
+loadHealth(0);setInterval(function(){loadHealth(0)},300000);
 </script></body></html>"""
 
 
@@ -454,6 +474,82 @@ def start_update():
     threading.Thread(target=_run_update, daemon=True).start()
     return {"ok": True}
 
+def _run(cmd, timeout=10):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return r.returncode, (r.stdout or "") + (r.stderr or "")
+    except Exception as e:
+        return 1, str(e)
+
+def _active(unit):
+    return _run(["systemctl", "is-active", unit])[1].strip() == "active"
+
+def _from_image(unit):
+    return _run(["systemctl", "show", "-p", "FragmentPath", "--value", unit])[1].strip().startswith("/usr/lib")
+
+def _read(path):
+    try: return open(path).read()
+    except Exception: return ""
+
+def _def_iface():
+    out = _run(["ip", "-o", "route", "get", "1.1.1.1"])[1].split()
+    return out[out.index("dev") + 1] if "dev" in out else "enp4s0"
+
+def run_health():
+    """Verify every BC250 customization survived the last update."""
+    items = []
+    def add(group, name, ok, detail=""):
+        items.append({"group": group, "name": name, "ok": bool(ok), "detail": str(detail or "")})
+    img, ver = "?", "?"
+    try:
+        d = json.loads(_run(["rpm-ostree", "status", "--booted", "--json"], 30)[1])["deployments"][0]
+        img = d.get("container-image-reference", "?"); ver = d.get("version", "?")
+    except Exception:
+        pass
+    add("Image", "Custom BC250 image", "sherwoodrick704-svg/bazzite-bc250" in img, "version %s" % ver)
+    n = os.cpu_count() or 0
+    det = "%d threads (want 16)" % n
+    if n != 16 and "0xFF" in _run(["/usr/libexec/bc250/bc250-8core-unlock", "status"])[1]:
+        det = "%d threads - unlock is armed, tap Reboot to restore 8 cores" % n
+    add("CPU / GPU", "8-core unlock", n == 16, det)
+    add("CPU / GPU", "Unlock service runs from image", _active("bc250-8core-unlock") and _from_image("bc250-8core-unlock"))
+    add("CPU / GPU", "GPU governor", _active("cyan-skillfish-governor-smu"))
+    add("CPU / GPU", "Memory kernel args", "ttm.pages_limit=3959290" in _read("/proc/cmdline"))
+    add("Fan", "Fan driver (nct6687)", any(l.startswith("nct6687 ") for l in _read("/proc/modules").splitlines()))
+    add("Fan", "Fan curve service runs from image", _active("bc250-fan") and _from_image("bc250-fan"))
+    rpm = fan_rpm()
+    add("Fan", "Fan spinning", (rpm or 0) > 0, "%s RPM" % rpm)
+    a = _read("/usr/libexec/bc250/bc250-autosleep.sh")
+    add("Auto-sleep", "Service runs from image", _active("bc250-autosleep") and _from_image("bc250-autosleep"))
+    add("Auto-sleep", "Watches downloads, disk, all network ports", "DISK_KBPS" in a and "/sys/class/net/*" in a)
+    add("Auto-sleep", "Stays awake while a game runs", "steam_game" in a and "GPU_BUSY_MHZ" in a)
+    add("Auto-sleep", "Stay Awake switch supported", "NOSLEEP" in a, "currently ON" if os.path.exists(STAY_AWAKE) else "currently off")
+    add("Dashboard", "Dashboard runs from image", _from_image("bc250-resmon"), "v6")
+    ifc = _def_iface()
+    add("Wake-on-LAN", "Network card armed (Wake-on: g)", "Wake-on: g" in _run(["ethtool", ifc])[1], ifc)
+    rc, con = _run(["nmcli", "-g", "GENERAL.CONNECTION", "device", "show", ifc])
+    con = con.strip() if rc == 0 else ""
+    nmw = _run(["nmcli", "-g", "802-3-ethernet.wake-on-lan", "connection", "show", con])[1] if con else ""
+    add("Wake-on-LAN", "Network profile keeps WoL", "magic" in nmw, con)
+    add("Wake-on-LAN", "Re-arms when network comes up", os.access("/usr/lib/NetworkManager/dispatcher.d/99-bc250-wol", os.X_OK))
+    add("Wake-on-LAN", "Re-arms after sleep", os.access("/usr/lib/systemd/system-sleep/bc250-resume.sh", os.X_OK))
+    add("Streaming", "Sunshine running", _run(["pgrep", "-x", "sunshine"])[0] == 0)
+    sc = _read("/var/home/bazzite/.config/sunshine/sunshine.conf")
+    add("Streaming", "Sunshine settings", bool(re.search(r"^\s*encoder\s*=\s*software", sc, re.M)) and
+        bool(re.search(r"^\s*max_bitrate\s*=\s*20000", sc, re.M)), "software encoder, 20 Mbps cap")
+    tip = _run(["tailscale", "ip", "-4"])[1].strip().splitlines()
+    tip = tip[0] if tip and tip[0].startswith("100.") else ""
+    add("Streaming", "Tailscale (remote play)", _active("tailscaled") and bool(tip), tip)
+    left = sorted(os.path.basename(x) for x in glob.glob("/etc/systemd/system/bc250-*.service"))
+    add("Leftovers", "No old /etc copies overriding the image", not left, ", ".join(left))
+    return {"ts": time.time(), "items": items, "image": img, "version": ver}
+
+def get_health(fresh=False):
+    with _hlock:
+        if fresh or time.time() - HEALTH["ts"] > 60:
+            HEALTH.update(run_health())
+        return dict(HEALTH)
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
@@ -463,6 +559,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path.startswith("/data"):
             self._send(json.dumps(build_data()).encode(), "application/json")
+        elif self.path.startswith("/health"):
+            self._send(json.dumps(get_health("fresh=1" in self.path)).encode(), "application/json")
         elif self.path.startswith("/mark"):
             self._send(json.dumps(add_marker()).encode(), "application/json")
         else:
@@ -483,7 +581,7 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     threading.Thread(target=sampler, daemon=True).start()
     srv = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
-    print("BC250 resource monitor v5 on :%d" % PORT, flush=True)
+    print("BC250 resource monitor v6 on :%d" % PORT, flush=True)
     srv.serve_forever()
 
 if __name__ == "__main__":
